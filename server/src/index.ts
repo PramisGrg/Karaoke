@@ -101,29 +101,43 @@ app.post('/api/merge/:roomId', async (req: Request, res: Response) => {
   }
 
   const outputFile = path.join(OUTPUT_DIR, `${roomId}_merged.mp3`);
-
-  // Build ordered input list: backing track first, then vocals
-  const orderedInputs: string[] = [];
-  if (fs.existsSync(BACKING_TRACK)) {
-    orderedInputs.push(BACKING_TRACK);
-  }
-  vocalFiles.forEach((f) => orderedInputs.push(f));
-
-  const totalInputs = orderedInputs.length;
-
-  // Explicit input pad labels are required for filter_complex to receive all
-  // streams. Without [0:a][1:a]... FFmpeg only routes the first stream and
-  // silently drops the rest.
-  const inputFlags = orderedInputs.map((f) => `-i "${f}"`).join(' ');
-  const pads = orderedInputs.map((_, i) => `[${i}:a]`).join('');
-  const filterComplex = `${pads}amix=inputs=${totalInputs}:duration=longest:normalize=0[out]`;
-  const cmd = `ffmpeg -y ${inputFlags} -filter_complex "${filterComplex}" -map "[out]" -c:a libmp3lame -b:a 192k "${outputFile}"`;
-
-  console.log('Running FFmpeg:', cmd);
+  const tempFiles: string[] = [];
 
   try {
+    // Chrome's MediaRecorder WebM files have Duration: N/A — amix cannot
+    // determine stream length from them. Convert each to WAV first so FFmpeg
+    // gets proper duration metadata before mixing.
+    const convertedVocals: string[] = [];
+    for (const webm of vocalFiles) {
+      const wav = webm.replace('.webm', '_converted.wav');
+      console.log(`Converting ${path.basename(webm)} → WAV`);
+      await execAsync(
+        `ffmpeg -y -i "${webm}" -ar 44100 -ac 2 -c:a pcm_s16le "${wav}"`
+      );
+      convertedVocals.push(wav);
+      tempFiles.push(wav);
+    }
+
+    // Build ordered input list: backing track first, then converted vocals
+    const orderedInputs: string[] = [];
+    if (fs.existsSync(BACKING_TRACK)) {
+      orderedInputs.push(BACKING_TRACK);
+    }
+    convertedVocals.forEach((f) => orderedInputs.push(f));
+
+    const totalInputs = orderedInputs.length;
+    const inputFlags = orderedInputs.map((f) => `-i "${f}"`).join(' ');
+
+    // Explicit pad labels required — without them FFmpeg silently drops all
+    // but the first input stream.
+    const pads = orderedInputs.map((_, i) => `[${i}:a]`).join('');
+    const filterComplex = `${pads}amix=inputs=${totalInputs}:duration=longest:normalize=0[out]`;
+    const cmd = `ffmpeg -y ${inputFlags} -filter_complex "${filterComplex}" -map "[out]" -c:a libmp3lame -b:a 192k "${outputFile}"`;
+
+    console.log('Running FFmpeg mix:', cmd);
     const { stderr } = await execAsync(cmd);
-    console.log('FFmpeg done:', stderr.slice(-200));
+    console.log('FFmpeg done:', stderr.slice(-300));
+
     res.json({
       success: true,
       outputFile,
@@ -133,6 +147,11 @@ app.post('/api/merge/:roomId', async (req: Request, res: Response) => {
     const message = err instanceof Error ? err.message : String(err);
     console.error('FFmpeg error:', message);
     res.status(500).json({ error: message });
+  } finally {
+    // Clean up temporary WAV files
+    for (const tmp of tempFiles) {
+      fs.unlink(tmp, () => {});
+    }
   }
 });
 

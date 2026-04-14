@@ -6,3 +6,5 @@ server/output/
 .env
 .env.local
 *.env
+
+client/.next/
